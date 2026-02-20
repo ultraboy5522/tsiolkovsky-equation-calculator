@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Tsiolkovsky Equation Calculator</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/pyodide/v0.24.1/full/pyodide.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/mathjs/11.8.0/math.min.js"></script>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; background-color: #1e1e1e; color: #ffffff; }
+        label { display: block; margin-top: 10px; }
+        input, textarea { width: 100%; background-color: #2e2e2e; color: #ffffff; border: 1px solid #555555; padding: 5px; font-family: monospace; }
+        input[type=number] { width: 100px; }
+        button { margin-top: 15px; background-color: #2e2e2e; color: #ffffff; border: 1px solid #ffffff; cursor: pointer; padding: 8px 12px; }
+        canvas { margin-top: 30px; width: 90vw !important; height: 500px !important; background-color: #2e2e2e; border: 1px solid #ffffff; border-radius: 8px; display: block; }
+        #equationOutput { height: 60px; margin-top: 10px; resize: none; }
+        #equationInputNew { height: 80px; margin-top: 15px; }
+        .flex-row { display: flex; gap: 20px; flex-wrap: wrap; }
+        .flex-col { flex: 1; min-width: 280px; }
+    </style>
+</head>
+<body>
+    <h1>Tsiolkovsky Equation Calculator</h1>
+    <div class="flex-row">
+        <div class="flex-col" style="flex: none; min-width: auto;">
+            <label>Initial Velocity (m/s): <input type="number" id="v0" value="0"></label>
+            <label>Stage 1 Thrust (N): <input type="number" id="thrust" value="10000"></label>
+            <label>Stage 1 Mass (kg): <input type="number" id="mass" value="1000"></label>
+            <label>Stage 1 Burn Time (s): <input type="number" id="time" value="100"></label>
+            <label>Drag Coefficient (Cd): <input type="number" id="cd" value="0.5" step="0.01" min="0"></label>
+            <label>Cross-sectional Area (m²): <input type="number" id="area" value="1" step="0.01" min="0"></label>
+            <label>Air Density (kg/m³): <input type="number" id="rho" value="1.225" step="0.001" min="0"></label>
+            <hr>
+            <h3>Stage 2 Parameters</h3>
+            <label>Stage 2 Thrust (N): <input type="number" id="thrust2" value="8000"></label>
+            <label>Stage 2 Mass (kg): <input type="number" id="mass2" value="500"></label>
+            <label>Stage 2 Burn Time (s): <input type="number" id="time2" value="80"></label>
+            <label>Paste NASA-style Equation:<br><textarea id="equationInputNew" placeholder="Example:
+Δv = v_e * ln(m0/mf)  # v_e = 2500, m0 = 1000, mf = 500"></textarea></label>
+            <button id="calculate">Calculate Trajectory</button>
+        </div>
+    </div>
+    <canvas id="trajectoryChart"></canvas>
+    <textarea id="trajectorySummary" readonly placeholder="Trajectory summary and equations will appear here." style="margin-top: 12px; height: 120px; font-family: monospace; background-color: #2e2e2e; color: #00ffff; border: 1px solid #555; border-radius: 6px;"></textarea>
+
+    <script>
+        let pyodideReady = false;
+        async function initPyodide() {
+            window.pyodide = await loadPyodide();
+            await pyodide.loadPackage(['numpy']);
+            pyodideReady = true;
+            console.log("Pyodide loaded");
+        }
+        initPyodide();
+
+        const ctx = document.getElementById('trajectoryChart').getContext('2d');
+        let chart = new Chart(ctx, {
+            type: 'line',
+            data: { 
+                labels: [], 
+                datasets: [
+                    { label: 'Altitude (m)', data: [], borderColor: '#00ffff', backgroundColor: '#00ffff', fill: false, pointRadius: 0, borderWidth: 2, yAxisID: 'y' },
+                    { label: 'Velocity (m/s)', data: [], borderColor: '#ff9900', backgroundColor: '#ff9900', fill: false, pointRadius: 0, borderWidth: 2, yAxisID: 'y1' }
+                ] 
+            },
+            options: { 
+                responsive: true, 
+                plugins: {
+                    legend: {
+                        labels: { color: '#00ffff' }
+                    }
+                },
+                scales: { 
+                    x: { 
+                        title: { display: true, text: 'Time (s)', color: '#00ffff' },
+                        grid: { color: '#555555' },
+                        ticks: { color: '#00ffff' },
+                        border: { color: '#00ffff' }
+                    }, 
+                    y: { 
+                        type: 'linear',
+                        position: 'left',
+                        title: { display: true, text: 'Altitude (m)', color: '#00ffff' },
+                        grid: { color: '#555555' },
+                        ticks: { color: '#00ffff' },
+                        border: { color: '#00ffff' }
+                    },
+                    y1: {
+                        type: 'linear',
+                        position: 'right',
+                        title: { display: true, text: 'Velocity (m/s)', color: '#ff9900' },
+                        grid: { drawOnChartArea: false },
+                        ticks: { color: '#ff9900' },
+                        border: { color: '#ff9900' }
+                    }
+                },
+                layout: {
+                    padding: 10
+                }
+            },
+            plugins: [{
+                id: 'custom_canvas_background_color',
+                beforeDraw: (chart) => {
+                    const ctx = chart.canvas.getContext('2d');
+                    ctx.save();
+                    ctx.globalCompositeOperation = 'destination-over';
+                    ctx.fillStyle = '#2e2e2e';
+                    ctx.fillRect(0, 0, chart.width, chart.height);
+                    ctx.restore();
+                }
+            }]
+        });
+
+        // Function to parse equation and autofill inputs
+        function parseAndFillEquation() {
+            const eqText = document.getElementById('equationInputNew').value;
+            if (!eqText.trim()) return;
+
+            // Remove comments for parsing
+            const eqNoComments = eqText.split('#')[0].trim();
+
+            // Attempt to find the RHS of the equation (after '=')
+            let rhs = eqNoComments;
+            const eqSplit = eqNoComments.split('=');
+            if (eqSplit.length >= 2) {
+                rhs = eqSplit.slice(1).join('=').trim();
+            }
+
+            try {
+                const node = math.parse(rhs);
+                // Extract variables
+                const variables = [];
+                node.traverse(function (node) {
+                    if (node.isSymbolNode) {
+                        if (!variables.includes(node.name)) {
+                            variables.push(node.name);
+                        }
+                    }
+                });
+
+                // Map variable names to input ids
+                // m0 -> mass, mf -> mass2, v_e -> thrust
+                // Also try to fill initial velocity v0 if v0 is present
+                const varToInputId = {
+                    'm0': 'mass',
+                    'mf': 'mass2',
+                    'v_e': 'thrust',
+                    'v0': 'v0',
+                    'thrust': 'thrust',
+                    'mass': 'mass',
+                    'mass2': 'mass2'
+                };
+
+                // Extract variable values from comments if present
+                // e.g. # v_e = 2500, m0 = 1000, mf = 500
+                const commentPart = eqText.split('#')[1];
+                if (commentPart) {
+                    // Parse variable assignments from comment
+                    const assignments = commentPart.split(',');
+                    assignments.forEach(assign => {
+                        const parts = assign.split('=');
+                        if (parts.length === 2) {
+                            const varName = parts[0].trim();
+                            const varValue = parts[1].trim();
+                            if (varToInputId[varName]) {
+                                const input = document.getElementById(varToInputId[varName]);
+                                if (input && !isNaN(parseFloat(varValue))) {
+                                    input.value = parseFloat(varValue);
+                                }
+                            }
+                        }
+                    });
+                }
+            } catch (e) {
+                // Parsing failed, do nothing
+                // console.log("Error parsing equation:", e);
+            }
+        }
+
+        document.getElementById('equationInputNew').addEventListener('input', parseAndFillEquation);
+
+        document.getElementById('calculate').addEventListener('click', async () => {
+            if (!pyodideReady) { alert("Pyodide is still loading..."); return; }
+
+            const v0 = parseFloat(document.getElementById('v0').value);
+            const thrust = parseFloat(document.getElementById('thrust').value);
+            const mass = parseFloat(document.getElementById('mass').value);
+            const time = parseFloat(document.getElementById('time').value);
+            const cd = parseFloat(document.getElementById('cd').value);
+            const area = parseFloat(document.getElementById('area').value);
+            const rho = parseFloat(document.getElementById('rho').value);
+            const thrust2 = parseFloat(document.getElementById('thrust2').value);
+            const mass2 = parseFloat(document.getElementById('mass2').value);
+            const time2 = parseFloat(document.getElementById('time2').value);
+
+            // For summary: try to extract equation from textarea if present
+            const eqText = document.getElementById('equationInputNew').value.trim();
+
+            // Calculate exhaust velocities for summary if possible (assuming v_e = Thrust / mdot, but we don't have mdot; if equation given, try to extract v_e)
+            // We'll use Tsiolkovsky rocket equation for delta-v as a summary, if possible
+            // Δv = v_e * ln(m0/mf)
+
+            // Try to estimate delta-v for each stage using the Tsiolkovsky equation if possible
+            // We'll assume: v_e = 2500 m/s (typical value) unless specified in equation comment
+            let ve1 = 2500, ve2 = 2500;
+            let ve1_found = false, ve2_found = false;
+            if (eqText && eqText.includes('v_e')) {
+                // Try to extract v_e value(s) from eqText comment
+                const commentPart = eqText.split('#')[1];
+                if (commentPart) {
+                    // look for v_e = ... (possibly multiple, e.g. v_e1, v_e2)
+                    const regex = /v_e\s*=?\s*([0-9.]+)/g;
+                    let match;
+                    while ((match = regex.exec(commentPart)) !== null) {
+                        if (!ve1_found) {
+                            ve1 = parseFloat(match[1]);
+                            ve1_found = true;
+                        } else if (!ve2_found) {
+                            ve2 = parseFloat(match[1]);
+                            ve2_found = true;
+                        }
+                    }
+                }
+            }
+
+            // Stage 1: m0 = mass, mf = mass - (assume all propellant burned: we don't have propellant mass, so use mass2 as next stage mass)
+            // Stage 2: m0 = mass2, mf = mass2 - (no further stages, so just mass2 as initial, and "dry mass" unknown)
+            // For summary, just show the formula and the numbers.
+
+            let deltaV1 = ve1 * Math.log(mass / mass2);
+            let deltaV2 = null;
+            // For stage 2, can't compute without final mass, so just skip or show formula
+
+            const pythonCode = `
+import numpy as np
+
+v0 = ${v0}
+thrust1 = ${thrust}
+mass1_initial = ${mass}
+time1 = ${time}
+thrust2 = ${thrust2}
+mass2_initial = ${mass2}
+time2 = ${time2}
+cd = ${cd}
+area = ${area}
+rho = ${rho}
+
+g = 9.81  # gravity
+dt = 1
+
+# Assume all propellant in each stage is burned during its burn time.
+# For simplicity, assume mass1_initial includes stage 2 mass and payload.
+# Stage 1 burns from mass1_initial down to mass2_initial (stage 2 + payload).
+# Stage 2 burns from mass2_initial down to mass2_final (unknown, so assume 90% of mass2_initial is propellant, 10% is dry payload).
+mass2_final = max(0.1 * mass2_initial, 0.01)  # Prevent zero division
+
+# Compute mass loss rates
+mdot1 = (mass1_initial - mass2_initial) / max(time1, 1e-6)
+mdot2 = (mass2_initial - mass2_final) / max(time2, 1e-6)
+
+t_values1 = np.arange(0, time1+dt, dt)
+altitudes = []
+velocities = []
+masses = []
+
+v = v0
+alt = 0
+mass1 = mass1_initial
+lifted_off = False
+
+for t in t_values1:
+    # Prevent negative mass
+    mass1 = max(mass1_initial - mdot1 * t, mass2_initial)
+    # Thrust check: if not enough thrust to overcome gravity, hold at ground
+    if not lifted_off:
+        if thrust1 > mass1 * g:
+            lifted_off = True
+        else:
+            v = 0
+            alt = 0
+            altitudes.append(alt)
+            velocities.append(v)
+            masses.append(mass1)
+            continue
+    drag_force = 0.5 * rho * cd * area * v**2
+    drag_acc = drag_force / mass1 if mass1 > 0 else 0
+    drag_acc = drag_acc if v > 0 else -drag_acc
+    a = thrust1/mass1 - g - drag_acc
+    v += a * dt
+    alt += v * dt
+    # Prevent negative altitude
+    if alt < 0:
+        alt = 0
+        v = 0
+    altitudes.append(alt)
+    velocities.append(v)
+    masses.append(mass1)
+
+# Stage 2
+t_values2 = np.arange(dt, time2+dt, dt)
+mass2 = mass2_initial
+for i, t in enumerate(t_values2):
+    # mass2 decreases from mass2_initial to mass2_final
+    mass2 = max(mass2_initial - mdot2 * (i+1), mass2_final)
+    drag_force = 0.5 * rho * cd * area * v**2
+    drag_acc = drag_force / mass2 if mass2 > 0 else 0
+    drag_acc = drag_acc if v > 0 else -drag_acc
+    a = thrust2/mass2 - g - drag_acc
+    v += a * dt
+    alt += v * dt
+    if alt < 0:
+        alt = 0
+        v = 0
+    altitudes.append(alt)
+    velocities.append(v)
+    masses.append(mass2)
+
+altitudes, velocities, masses
+`;
+
+            const result = await pyodide.runPythonAsync(pythonCode);
+            const altitudes = result[0].toJs();
+            const velocities = result[1].toJs();
+            const masses = result[2].toJs();
+
+            // Calculate max altitude, max velocity, final altitude and final velocity (realistic: only above ground)
+            const maxAltitude = Math.max(...altitudes);
+            const maxVelocity = Math.max(...velocities.map(v => Math.abs(v)));
+            const finalAltitude = altitudes[altitudes.length - 1];
+            const finalVelocity = velocities[velocities.length - 1];
+            const minAltitude = Math.min(...altitudes);
+
+            let summaryText = '';
+            summaryText += `Parameters:\n`;
+            summaryText += `  Stage 1: Thrust = ${thrust} N, Mass = ${mass} kg, Burn Time = ${time} s\n`;
+            summaryText += `  Stage 2: Thrust = ${thrust2} N, Mass = ${mass2} kg, Burn Time = ${time2} s\n`;
+            summaryText += `  Drag Coefficient = ${cd}, Area = ${area} m², Air Density = ${rho} kg/m³\n\n`;
+            summaryText += `Equations used:\n`;
+            summaryText += `  Mass loss per stage, thrust check before lift-off, no negative altitudes.\n`;
+            summaryText += `  Altitude/velocity numerically:\n`;
+            summaryText += `    F_drag = 0.5 * rho * Cd * A * v²\n`;
+            summaryText += `    a = (Thrust / Mass) - g - (F_drag / Mass)\n`;
+            summaryText += `    v += a * dt,   altitude += v * dt\n`;
+            summaryText += `    (dt = 1 s)\n\n`;
+            summaryText += `Delta-v (Tsiolkovsky Rocket Equation):\n`;
+            summaryText += `  Δv₁ = vₑ₁ * ln(m₀/m_f)\n`;
+            summaryText += `    = ${ve1} * ln(${mass}/${mass2}) ≈ ${deltaV1.toFixed(2)} m/s\n`;
+            if (ve2_found) {
+                summaryText += `  Δv₂ = vₑ₂ * ln(m₀₂/m_f₂) (not enough data to compute numerically)\n`;
+            }
+            summaryText += `\nTrajectory Results:\n`;
+            summaryText += `  Maximum Altitude: ${maxAltitude.toFixed(2)} m\n`;
+            summaryText += `  Maximum Velocity: ${maxVelocity.toFixed(2)} m/s\n`;
+            summaryText += `  Final Altitude: ${finalAltitude.toFixed(2)} m\n`;
+            summaryText += `  Final Velocity: ${finalVelocity.toFixed(2)} m/s\n`;
+
+            if (eqText) {
+                summaryText += `\nUser equation:\n${eqText}\n`;
+            }
+
+            // Set summary in textarea
+            document.getElementById('trajectorySummary').value = summaryText;
+
+            chart.data.labels = Array.from({length: altitudes.length}, (_, i) => i);
+            chart.data.datasets[0].data = Array.from(altitudes);
+            chart.data.datasets[1].data = Array.from(velocities);
+            chart.update();
+        });
+    </script>
+</body>
+</html>
